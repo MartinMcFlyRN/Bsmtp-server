@@ -1,0 +1,51 @@
+# bsmtp configuration
+# Copy to bsmtp.toml (or pass -config /path/to/file.toml).
+# Durations use Go syntax: "30s", "10m", "4h".
+
+[server]
+# Address the SMTP listener binds to.
+listen = ":2525"
+# Name announced in the SMTP banner and used in outgoing EHLO.
+# Should match the PTR (reverse DNS) of your sending IP.
+hostname = "mail.example.com"
+# Networks allowed to submit mail. ["any"] makes this an OPEN RELAY: don't.
+allow = ["127.0.0.0/8", "::1/128"]
+# Show the bsmtp version in the SMTP banner and Received header.
+# Set to false to avoid disclosing it to remote clients.
+show_version = true
+# Max message size in bytes (25 MB).
+max_message_size = 26214400
+max_recipients = 100
+read_timeout = "5m"
+# Enable STARTTLS for incoming connections.
+# tls_cert = "/etc/bsmtp/cert.pem"
+# tls_key  = "/etc/bsmtp/key.pem"
+
+[queue]
+dir = "queue"
+# Concurrent outgoing connections.
+workers = 10
+# Retries on temporary (4xx) failures before bouncing.
+max_retries = 5
+# Delay before the first retry; doubles at every retry up to max_retry_delay.
+retry_delay = "10m"
+max_retry_delay = "4h"
+
+[rate]
+# Max emails sent per hour, in total. 0 = unlimited.
+global = 20000
+# Default max emails per hour for each destination domain. 0 = unlimited.
+domain = 2000
+
+# Per-domain overrides of rate.domain.
+[rate.domains]
+"gmail.com"   = 1000
+"hotmail.com" = 500
+"libero.it"   = 300
+
+[delivery]
+# Destination SMTP port (25 in production).
+port = 25
+dial_timeout = "30s"
+# Max duration of a single SMTP session with a remote MX.
+timeout = "5m"

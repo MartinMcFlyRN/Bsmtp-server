@@ -1,0 +1,12 @@
+# binari
+/mail/*
+/bsmtp.toml
+/bsmtp
+/bsmtp-serveer
+/Bsmtp-server
+/ciao
+*-linux
+*.exe
+# file di macOS
+.DS_Store
+
