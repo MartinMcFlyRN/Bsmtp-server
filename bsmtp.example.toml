@@ -74,3 +74,15 @@ throttle_pause = "5m"
 "gmail.com"   = 5
 "outlook.com" = 3
 "libero.it"   = 1
+
+[dkim]
+# Directory with one file per signing domain: <dir>/<domain>.toml holds the
+# selector, the private key and the signing settings for that domain.
+# Create one with: bsmtp dkim keygen -domain example.com
+# Messages are signed with the key of the domain in their From: header.
+# After adding or changing files: kill -HUP <pid> (no restart needed).
+# "" = never sign.
+dir = "dkim"
+# true = reject (550) messages whose From: domain has no key, so nothing
+# leaves unsigned. false = send them unsigned (logged once per domain).
+require = false

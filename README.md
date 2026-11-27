@@ -42,6 +42,9 @@ your app ──SMTP──▶ bsmtp ──▶ disk queue ──▶ rate limiter �
   - a domain that replies `421` or cannot be reached is paused.
 
   See [Connections and throttling](#connections-and-throttling).
+- **DKIM signing per domain**: one file per sending domain in `dkim/`, with
+  RSA or Ed25519 keys, a key generator and a DNS check. See
+  [DKIM signing](#dkim-signing).
 - **Queue management command**: `bsmtp queue stats | flush | remove` works
   while the server is running. See [Managing the queue](#managing-the-queue).
 - **Group fsync**: emails accepted at the same time share one disk flush.
@@ -66,6 +69,7 @@ go build -o bsmtp .
 ./bsmtp -config /etc/bsmtp.toml # explicit config path
 ./bsmtp -version
 ./bsmtp queue stats             # see "Managing the queue"
+./bsmtp dkim keygen -domain example.com  # see "DKIM signing"
 ```
 
 To set the version at build time:
@@ -151,6 +155,91 @@ How the limits are applied:
 | `max_messages_per_connection` | `50` | Emails sent over one connection before `QUIT`. `1` opens a new connection for every email |
 | `idle_timeout` | `"15s"` | Close a connection unused for this long. `"0s"` disables reuse |
 | `throttle_pause` | `"5m"` | Pause the whole domain after a `421` reply or when none of its MX hosts is reachable. `"0s"` disables pausing |
+
+### `[dkim]`: signing
+
+| Key | Default | Description |
+|---|---|---|
+| `dir` | `"dkim"` | Directory with one `<domain>.toml` file per signing domain. `""` disables signing |
+| `require` | `false` | `true` rejects (`550 5.7.1`) messages whose `From:` domain has no key. `false` sends them unsigned and logs the domain once |
+
+## DKIM signing
+
+Every message is signed when bsmtp accepts it, once, before it is split into
+per-recipient queue entries. Signing therefore costs one RSA operation per
+submitted message (about 1 ms for a 2048-bit key), not one per delivery
+attempt.
+
+### Which key signs a message
+
+bsmtp takes the domain of the `From:` header, the address DMARC aligns with,
+and looks for `dkim/<domain>.toml`. If there is no such file, it tries the
+parent domains whose file sets `subdomains = true`. For example,
+`news.example.com` is signed with `d=example.com`, which DMARC relaxed
+alignment accepts. If the message has no `From:` header, the envelope sender's
+domain is used.
+
+### Creating a key
+
+```sh
+./bsmtp dkim keygen -domain example.com                  # RSA 2048, selector bsmtpYYYYMM
+./bsmtp dkim keygen -domain example.com -type ed25519 -selector ed1
+```
+
+This writes `dkim/example.com.toml` with permissions `600` and prints the TXT
+record to publish:
+
+```
+bsmtp202611._domainkey.example.com. IN TXT ( "v=DKIM1; k=rsa; p=MIIBIjAN..." "...IDAQAB" )
+```
+
+Then:
+
+1. Publish the record with your DNS provider.
+2. Run `./bsmtp dkim check` to confirm the published key matches the private
+   key.
+3. Make a running server load the new file with `kill -HUP <pid>`. There is no
+   need to restart, and if a file has errors the server keeps the previous
+   keys.
+
+`./bsmtp dkim dns [-domain D]` prints the records again at any time.
+
+### The domain file
+
+`dkim/<domain>.toml`. The file name is the signing domain (`d=`):
+
+| Key | Default | Description |
+|---|---|---|
+| `selector` | required | DNS label of the key (`<selector>._domainkey.<domain>`) |
+| `private_key` | | PEM private key, inline (PKCS#8 or PKCS#1, RSA or Ed25519) |
+| `private_key_file` | | Path to a PEM file instead, relative to the `dkim` directory |
+| `canonicalization` | `"relaxed/relaxed"` | `header/body`, each `relaxed` or `simple` |
+| `headers` | see below | Header fields signed when present. Must include `From` |
+| `oversign` | see below | Header fields signed one extra time, so a copy added later (a second `From:` or `Subject:`) breaks the signature |
+| `expiration` | `"0s"` | Signature validity (`x=` tag). `0s` means it never expires. If you set it, make it longer than the queue's retry window |
+| `identity` | none | `i=` tag, an address in the domain or a subdomain |
+| `subdomains` | `false` | Also sign mail from subdomains of this domain |
+
+Signed by default: `From`, `Reply-To`, `Subject`, `Date`, `To`, `Cc`,
+`Message-ID`, `In-Reply-To`, `References`, `MIME-Version`, `Content-Type`,
+`Content-Transfer-Encoding`, `Content-Disposition`, `List-Id`,
+`List-Unsubscribe`, `List-Unsubscribe-Post` and `Feedback-ID`.
+
+Oversigned by default: `From`, `Reply-To`, `Subject`, `Date`, `To`, `Cc`,
+`List-Unsubscribe` and `List-Unsubscribe-Post`.
+
+Gmail and Yahoo require `List-Unsubscribe` and `List-Unsubscribe-Post` to be
+covered by the DKIM signature for one-click unsubscribe in bulk mail. The
+`Received` header that bsmtp adds is never signed.
+
+### Key rotation
+
+1. Generate a key with a new selector into a temporary directory, or edit the
+   file's `selector` and `private_key` by hand.
+2. Publish the new record and wait for DNS to propagate.
+3. Switch the file to the new key and run `kill -HUP <pid>`.
+4. Remove the old record a few days later, once queued mail signed with it has
+   been delivered.
 
 ## Connections and throttling
 
@@ -407,6 +496,8 @@ authentication.
 | [`commit.go`](commit.go) | Group fsync |
 | `sync_*.go`, `lock_*.go` | Platform-specific disk sync and directory lock |
 | [`limiter.go`](limiter.go) | Hourly rate limiter |
+| [`dkim.go`](dkim.go) | DKIM key files, signing, reload |
+| [`dkim_cmd.go`](dkim_cmd.go) | `bsmtp dkim keygen \| dns \| check` |
 | [`delivery.go`](delivery.go) | MX lookup, delivery, connection reuse, error classification |
 | `*_test.go` | Tests |
 
@@ -424,12 +515,19 @@ The tests cover:
 - restoring the queue after a restart;
 - end-to-end delivery against a local bsmtp instance acting as the remote MX,
   which returns greylisting and "user unknown" replies;
+- DKIM signing and verification (RSA and Ed25519, tampering, key lookup,
+  bad key files, key generation, DNS check), including a signature verified
+  after the message travelled through the queue to an MX;
 - configuration parsing.
 
 ## Limitations and known behavior
 
-- **No DKIM signing yet.** Major providers send unsigned bulk mail to spam.
-  Configure SPF, DKIM and DMARC before sending campaigns.
+- **One DKIM signature per message.** Dual signing (RSA and Ed25519 together)
+  is not supported. Use RSA 2048, which every receiver verifies. SPF and DMARC
+  are DNS records you must publish yourself.
+- **Messages are signed when accepted.** Changing a key does not re-sign mail
+  already in the queue, so keep old DNS records published until the queue has
+  drained.
 - **No SMTP AUTH.** Access is controlled only by the IP allowlist.
 - **Only `421` replies and unreachable MX hosts pause a domain.** Some
   providers signal throttling with other `4xx` codes (for example `451 4.7.x`).

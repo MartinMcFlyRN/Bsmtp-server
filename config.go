@@ -16,7 +16,7 @@ import (
 // version is the bsmtp version. Override at build time with:
 //
 //	go build -ldflags "-X main.version=1.2.3"
-var version = "0.5.0"
+var version = "0.6.0"
 
 // FileConfig mirrors the TOML configuration file.
 type FileConfig struct {
@@ -24,6 +24,12 @@ type FileConfig struct {
 	Queue    QueueSection    `toml:"queue"`
 	Rate     RateSection     `toml:"rate"`
 	Delivery DeliverySection `toml:"delivery"`
+	DKIM     DKIMSection     `toml:"dkim"`
+}
+
+type DKIMSection struct {
+	Dir     string `toml:"dir"`     // one <domain>.toml per signing domain; "" disables signing
+	Require bool   `toml:"require"` // reject messages whose From: domain has no key
 }
 
 type ServerSection struct {
@@ -94,6 +100,7 @@ func defaultConfig() FileConfig {
 			IdleTimeout:    15 * time.Second,
 			ThrottlePause:  5 * time.Minute,
 		},
+		DKIM: DKIMSection{Dir: "dkim"},
 	}
 }
 
@@ -149,6 +156,7 @@ func (c *FileConfig) validate() error {
 	check(c.Delivery.MaxPerConn >= 1, "delivery.max_messages_per_connection must be >= 1")
 	check(c.Delivery.IdleTimeout >= 0, "delivery.idle_timeout must be >= 0")
 	check(c.Delivery.ThrottlePause >= 0, "delivery.throttle_pause must be >= 0")
+	check(c.DKIM.Dir != "" || !c.DKIM.Require, "dkim.require needs dkim.dir")
 	if _, err := parseNets(c.Server.Allow); err != nil {
 		errs = append(errs, fmt.Errorf("server.allow: %w", err))
 	}
