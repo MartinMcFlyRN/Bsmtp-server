@@ -25,6 +25,14 @@ read_timeout = "5m"
 dir = "queue"
 # Concurrent outgoing connections.
 workers = 10
+# Max emails held in memory (waiting for a send slot or being delivered).
+# Everything else waits on disk. ~1 KB of RAM per entry.
+active_limit = 10000
+# Flush every accepted email to disk before replying 250 to the client.
+# Emails accepted at the same time by parallel SMTP sessions share one flush,
+# so submit over several connections. false = much faster submission, but a
+# power loss can lose recent mail.
+fsync = true
 # Retries on temporary (4xx) failures before bouncing.
 max_retries = 5
 # Delay before the first retry; doubles at every retry up to max_retry_delay.

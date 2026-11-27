@@ -15,6 +15,10 @@ import (
 const defaultConfigPath = "bsmtp.toml"
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "queue" {
+		os.Exit(queueCommand(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	configPath := flag.String("config", defaultConfigPath, "path to the configuration file")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
@@ -45,7 +49,7 @@ func main() {
 	}
 	queue, err := NewQueue(cfg.queueConfig(), cfg.deliverer().Deliver)
 	if err != nil {
-		log.Fatalf("opening queue: %v", err)
+		log.Fatalf("opening queue %s: %v", cfg.Queue.Dir, err)
 	}
 	defer queue.Close()
 	log.Printf("queue: %s, max retries %d", cfg.rateSummary(), cfg.Queue.MaxRetries)
@@ -57,6 +61,11 @@ func main() {
 	qctx, stopQueue := context.WithCancel(context.Background())
 	queueDone := make(chan struct{})
 	go func() { queue.Run(qctx); close(queueDone) }()
+	go func() {
+		if err := queue.ServeControl(qctx); err != nil {
+			log.Printf("control socket disabled (bsmtp queue commands need the server stopped): %v", err)
+		}
+	}()
 
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()

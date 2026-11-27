@@ -16,7 +16,7 @@ import (
 // version is the bsmtp version. Override at build time with:
 //
 //	go build -ldflags "-X main.version=1.2.3"
-var version = "0.2.0"
+var version = "0.4.0"
 
 // FileConfig mirrors the TOML configuration file.
 type FileConfig struct {
@@ -41,6 +41,8 @@ type ServerSection struct {
 type QueueSection struct {
 	Dir           string        `toml:"dir"`
 	Workers       int           `toml:"workers"`
+	ActiveLimit   int           `toml:"active_limit"`
+	Fsync         bool          `toml:"fsync"`
 	MaxRetries    int           `toml:"max_retries"`
 	RetryDelay    time.Duration `toml:"retry_delay"`
 	MaxRetryDelay time.Duration `toml:"max_retry_delay"`
@@ -72,6 +74,8 @@ func defaultConfig() FileConfig {
 		Queue: QueueSection{
 			Dir:           "queue",
 			Workers:       10,
+			ActiveLimit:   10000,
+			Fsync:         true,
 			MaxRetries:    5,
 			RetryDelay:    10 * time.Minute,
 			MaxRetryDelay: 4 * time.Hour,
@@ -119,6 +123,7 @@ func (c *FileConfig) validate() error {
 	check((c.Server.TLSCert == "") == (c.Server.TLSKey == ""), "server.tls_cert and server.tls_key must be set together")
 	check(c.Queue.Dir != "", "queue.dir is required")
 	check(c.Queue.Workers > 0, "queue.workers must be > 0")
+	check(c.Queue.ActiveLimit > 0, "queue.active_limit must be > 0")
 	check(c.Queue.MaxRetries >= 0, "queue.max_retries must be >= 0")
 	check(c.Queue.RetryDelay > 0, "queue.retry_delay must be > 0")
 	check(c.Queue.MaxRetryDelay >= c.Queue.RetryDelay, "queue.max_retry_delay must be >= queue.retry_delay")
@@ -173,6 +178,8 @@ func (c *FileConfig) queueConfig() QueueConfig {
 		RetryDelay:    c.Queue.RetryDelay,
 		MaxRetryDelay: c.Queue.MaxRetryDelay,
 		Workers:       c.Queue.Workers,
+		ActiveLimit:   c.Queue.ActiveLimit,
+		Fsync:         c.Queue.Fsync,
 	}
 }
 

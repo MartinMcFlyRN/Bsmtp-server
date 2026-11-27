@@ -16,8 +16,13 @@ your app ──SMTP──▶ bsmtp ──▶ disk queue ──▶ rate limiter �
 - **SMTP submission server** (RFC 5321): EHLO/HELO, MAIL, RCPT, DATA, RSET,
   NOOP, VRFY, QUIT, with PIPELINING, 8BITMIME, SIZE, ENHANCEDSTATUSCODES and
   optional STARTTLS.
-- **Persistent queue**: each message is stored once on disk, with one queue
-  item per recipient. Pending mail survives restarts.
+- **Split persistent queue** built for large volumes:
+  - mail is stored on disk by state (`incoming`, `active`, `deferred`);
+  - only a bounded number of entries is kept in memory;
+  - pending mail survives restarts, and a restart reads file names only, not
+    file contents.
+
+  See [Queue design](#queue-design).
 - **Rate limiting**:
   - a global limit of emails per hour;
   - a default limit per destination domain;
@@ -31,6 +36,9 @@ your app ──SMTP──▶ bsmtp ──▶ disk queue ──▶ rate limiter �
 - **Direct MX delivery**: MX hosts are tried in preference order, falling back
   to the domain's address records when it has no MX. Null MX (RFC 7505) is
   handled. Opportunistic STARTTLS is used when the remote server offers it.
+- **Queue management command**: `bsmtp queue stats | flush | remove` works
+  while the server is running. See [Managing the queue](#managing-the-queue).
+- **Group fsync**: emails accepted at the same time share one disk flush.
 - **Delivery log**: every attempt is recorded in `queue/delivery.log` as JSON
   lines, which you can use for bounce processing and reporting.
 - **Access control**: only allowlisted networks may submit mail (localhost by
@@ -51,6 +59,7 @@ go build -o bsmtp .
 ./bsmtp                         # reads ./bsmtp.toml
 ./bsmtp -config /etc/bsmtp.toml # explicit config path
 ./bsmtp -version
+./bsmtp queue stats             # see "Managing the queue"
 ```
 
 To set the version at build time:
@@ -92,6 +101,8 @@ value stops the server at startup with an explanatory message.
 |---|---|---|
 | `dir` | `"queue"` | Queue directory |
 | `workers` | `10` | Concurrent outgoing connections |
+| `active_limit` | `10000` | Maximum entries held in memory. The rest waits on disk |
+| `fsync` | `true` | Flush each accepted email to disk before replying `250`. Emails accepted at the same time share one flush (see [Group fsync](#group-fsync)). `false` is much faster but can lose recent mail on a power loss |
 | `max_retries` | `5` | Retries after the first attempt on temporary failures |
 | `retry_delay` | `"10m"` | Delay before the first retry. Doubles at each retry |
 | `max_retry_delay` | `"4h"` | Upper limit for the retry delay |
@@ -117,6 +128,10 @@ How the limits are applied:
   others.
 - Retries count against the limits, because the receiving server sees them as
   new connections.
+- A rate-limited domain keeps at most 5 minutes' worth of sends in memory. The
+  rest of its backlog is parked in `deferred/`, each email at the time it will
+  be sent. For example, a list of 500,000 Gmail addresses at 1000/h neither
+  fills memory nor delays other domains.
 
 ### `[delivery]`: outgoing SMTP
 
@@ -126,17 +141,153 @@ How the limits are applied:
 | `dial_timeout` | `"30s"` | Connection timeout |
 | `timeout` | `"5m"` | Maximum duration of one SMTP session with a remote MX |
 
-## Queue layout
+## Queue design
+
+The queue is split by state into directories, in the style of Postfix:
 
 ```
 queue/
-├── msgs/<id>.eml     message data, stored once per message
-├── items/<id>.json   one file per recipient: envelope, attempts, next retry
-└── delivery.log      outcome of every attempt (JSON lines)
+├── incoming/<hh>/<id>.<n>   accepted, not yet scheduled
+├── active/<hh>/<id>.<n>     in memory: waiting for a send slot or being delivered
+├── deferred/<ms>/<id>.<n>   waiting for a retry or for a rate-limited domain
+├── corrupt/                 unreadable entries, set aside for inspection
+├── delivery.log             outcome of every attempt (JSON lines)
+├── control.sock             admin socket of the running server (owner only)
+└── .lock                    held by the process using the queue
 ```
 
-Files are written atomically (write to a temporary file, then rename). When
-all recipients of a message are done, the message file is removed.
+**Entries**
+
+- Each entry is **one file per recipient**: a JSON header line (`from`, `to`,
+  `created`) followed by the raw message.
+- A file is written once and never modified. Moving it between states is a
+  `rename`, which is cheap and atomic.
+- The file name records the attempts made so far in `<n>`. A deferred file's
+  due time is the name of its directory, so updating either needs no rewrite.
+
+**Directories**
+
+- `<hh>` is one of 256 hash buckets, so even with millions of entries each
+  directory stays small.
+- `<ms>` is a time bucket: the due time in Unix milliseconds, rounded up to the
+  minute. Finding due work only lists the bucket names, never the files inside
+  waiting buckets.
+
+**Flow**
+
+```
+Enqueue ─▶ incoming ─▶ (loader) ─▶ active ─▶ dispatcher ─▶ deliver
+                          ▲           │                      │
+                          │           └─ domain over its     ├─ sent / bounced ─▶ file removed
+                          │              share ─▶ deferred   └─ 4xx ─▶ deferred/<retry time>
+                          └──── due buckets ◀──── deferred
+```
+
+1. **Enqueue**
+   - SMTP submission writes the entries under temporary names, then renames
+     them into `incoming/`.
+   - If any write fails, no recipient becomes visible and the client receives
+     `451`.
+2. **Loader**
+   - Keeps the active queue filled up to `active_limit`, taking due
+     `deferred/` buckets first and then `incoming/`.
+   - When a rate-limited domain already holds its share, the loader parks the
+     entry in the deferred bucket of its future send slot.
+3. **Dispatcher**
+   - Picks the next domain allowed to send, according to the global and
+     per-domain limits.
+   - Rotates between domains that are ready at the same time.
+4. **Single owner**
+   - The process using the queue holds an exclusive lock on `queue/.lock`.
+   - A second server on the same directory refuses to start.
+5. **Crash recovery**
+   - On startup, entries left in `active/` are moved back to `incoming/`.
+   - Interrupted writes, which are dot-prefixed temporary files, are removed.
+
+### Group fsync
+
+With `fsync = true`, bsmtp replies `250` only once the email is on stable
+storage. Each email is written under a temporary name, synced to disk, renamed
+into `incoming/`, and then its directory entry is synced too, so an email that
+was accepted cannot be lost.
+
+Emails submitted at the same moment by different SMTP sessions are committed
+together, with two disk barriers per group instead of two per email. The busier
+the server, the bigger the groups:
+
+| Parallel SMTP sessions | Accepted/s with fsync (macOS) | Emails per disk flush |
+|---|---|---|
+| 1 | ~140 | 1 |
+| 20 | ~1,450 | 10 |
+| 100 | ~3,200 | 50 |
+
+Submit over several SMTP connections in parallel (for example 20 to 100) to
+benefit from this.
+
+The disk barriers depend on the system:
+
+| System | Barrier used |
+|---|---|
+| Linux | One `syncfs` per barrier. The queue directory must be on a single filesystem |
+| macOS | A plain `fsync` per file, plus one `F_FULLFSYNC` per barrier to flush the drive cache |
+| Other systems | One sync per file and per directory |
+
+### Performance
+
+Measured on a MacBook with 20 KB messages:
+
+| Operation | Result |
+|---|---|
+| Enqueue with `fsync = false`, 20 sessions | ~10,000/s |
+| Enqueue with `fsync = true`, 100 sessions | ~3,200/s |
+| Restart with 200,000 pending | 0.09 s |
+| Dispatch throughput, instant delivery | ~4,700/s |
+
+Real delivery, at tens to hundreds of emails per second, is far below these
+figures.
+
+## Managing the queue
+
+```sh
+bsmtp queue stats                         # emails per state
+bsmtp queue stats -domains -top 20        # plus the 20 largest destination domains
+bsmtp queue flush                         # retry all deferred emails now
+bsmtp queue flush -domain gmail.com       # only those for one domain
+bsmtp queue remove -from promo@example.it # stop a campaign (by envelope sender)
+bsmtp queue remove -domain example.com    # or by -to <address>, or -all
+```
+
+Every command accepts `-config <file>` and uses the queue directory from it.
+
+**Running server or not**
+
+- If the server is running, the command is executed by it through
+  `queue/control.sock`, so its in-memory state stays consistent.
+- If the server is stopped, the command opens the queue directly.
+- A line on stderr says which of the two happened.
+
+**What each command does**
+
+- **`stats`**
+  - Shows the counts kept by the server, which is instant.
+  - `-domains` reads the header of every email on disk, so it is slower on very
+    large queues.
+- **`flush`**
+  - Makes matching deferred emails due now.
+  - Rate limits still apply. Emails parked for a rate-limited domain are parked
+    again, in order.
+- **`remove`**
+  - Deletes matching emails from `incoming/`, `deferred/` and the active queue
+    in memory, so a campaign stops immediately.
+  - Emails being delivered at that moment are not interrupted. The command
+    reports how many there are.
+  - Each removed email gets a `removed` line in `delivery.log`.
+  - It requires a filter or `-all`.
+- **Filters** (`-from`, `-to`, `-domain`) are exact and case-insensitive. When
+  combined, all of them must match.
+
+While `flush` or `remove` run, the server pauses refilling the active queue.
+On a queue of millions of emails, this can briefly slow sending down.
 
 Example lines from `delivery.log`:
 
@@ -153,6 +304,7 @@ The `status` field takes one of three values:
 | `sent` | Accepted by the recipient's MX |
 | `deferred` | Temporary failure, will be retried |
 | `bounced` | Permanent failure or retries exhausted. Remove the address from your list |
+| `removed` | Deleted with `bsmtp queue remove` |
 
 ## Sending a test message
 
@@ -174,7 +326,11 @@ authentication.
 | [`config.go`](config.go) | TOML config, defaults, validation, version |
 | [`server.go`](server.go) | SMTP listener and connection management |
 | [`session.go`](session.go) | SMTP protocol handling for each connection |
-| [`queue.go`](queue.go) | Persistent queue, dispatcher, retries, delivery log |
+| [`queue.go`](queue.go) | Split queue: storage, loader, dispatcher, retries, delivery log |
+| [`queue_admin.go`](queue_admin.go) | Queue stats, flush, remove, control socket |
+| [`queue_cmd.go`](queue_cmd.go) | `bsmtp queue` command line |
+| [`commit.go`](commit.go) | Group fsync |
+| `sync_*.go`, `lock_*.go` | Platform-specific disk sync and directory lock |
 | [`limiter.go`](limiter.go) | Hourly rate limiter |
 | [`delivery.go`](delivery.go) | MX lookup and delivery to remote servers |
 | `*_test.go` | Tests |
@@ -207,6 +363,11 @@ The tests cover:
   that item is retried on restart and the recipient may receive it twice.
 - **One recipient per SMTP transaction** when delivering. This suits
   personalized DEM messages.
+- **Multi-recipient messages are stored once per recipient.** A message
+  submitted with 100 recipients is written 100 times. DEM messages usually have
+  one recipient each, so this rarely matters.
+- **Old queue format is not migrated.** If `queue/items/` and `queue/msgs/`
+  from version 0.2 exist, they are ignored with a warning.
 - **Outbound TLS does not verify certificates.** It encrypts when the remote
   server offers STARTTLS, but does not check the certificate (MTA-STS and DANE
   are not implemented).
