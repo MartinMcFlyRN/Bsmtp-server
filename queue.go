@@ -52,6 +52,9 @@ type QueueConfig struct {
 	MaxRetryDelay time.Duration  // cap for the retry delay
 	Workers       int            // concurrent deliveries
 	ActiveLimit   int            // max entries held in memory (queued + in flight)
+	DomainConns   int            // default max concurrent deliveries per domain, 0 = unlimited
+	DomainConnMax map[string]int // per-domain overrides of DomainConns
+	ThrottlePause time.Duration  // pause a domain after 421 or unreachable MX, 0 = never
 	Fsync         bool           // fsync each entry on enqueue (durable, slower)
 
 	// Tuning; the defaults suit production, tests shorten them.
@@ -89,13 +92,70 @@ type QueueStats struct {
 }
 
 type domainQueue struct {
-	items         []*Item   // FIFO of items ready to send
-	lim           *limiter  // per-domain hourly rate
-	cap           int       // max items in the active queue for this domain
-	count         int       // items in the active queue (queued + in flight)
-	reservedUntil time.Time // next free slot for entries parked in deferred/
-	seq           uint64    // when it was last served: round-robin among equals
-	index         int       // position in Queue.ready, -1 if not there
+	items         []*Item       // FIFO of items ready to send
+	lim           *limiter      // per-domain hourly rate
+	maxConns      int           // max concurrent deliveries, 0 = unlimited
+	inflight      int           // deliveries in progress
+	pausedUntil   time.Time     // no new deliveries before this (throttling)
+	avgDur        time.Duration // moving average of delivery time
+	count         int           // items in the active queue (queued + in flight)
+	reservedUntil time.Time     // next free slot for entries parked in deferred/
+	seq           uint64        // when it was last served: round-robin among equals
+	index         int           // position in Queue.ready, -1 if not there
+}
+
+// readyAt is when the domain may start its next delivery.
+func (dq *domainQueue) readyAt() time.Time {
+	if dq.pausedUntil.After(dq.lim.next) {
+		return dq.pausedUntil
+	}
+	return dq.lim.next
+}
+
+func (dq *domainQueue) canDispatch() bool {
+	return len(dq.items) > 0 && (dq.maxConns == 0 || dq.inflight < dq.maxConns)
+}
+
+// interval estimates the time between two sends of this domain: its rate
+// limit or, for a domain limited by connections, the average delivery
+// time divided by the connections, whichever is slower. 0 = no limit.
+// known is false for a connection-limited domain not yet measured.
+func (dq *domainQueue) interval() (iv time.Duration, known bool) {
+	iv = dq.lim.interval
+	if dq.maxConns > 0 {
+		if dq.avgDur == 0 {
+			return iv, iv > 0 // the rate is the best guess we have
+		}
+		iv = max(iv, dq.avgDur/time.Duration(dq.maxConns))
+	}
+	return iv, true
+}
+
+// capacity is how many items the domain may hold in the active queue:
+// DomainLookahead worth of sends, or a small batch until measured.
+func (dq *domainQueue) capacity(lookahead time.Duration, activeLimit int) int {
+	iv, known := dq.interval()
+	switch {
+	case !known:
+		return max(1, min(dq.maxConns*20, activeLimit))
+	case iv == 0:
+		return activeLimit
+	}
+	return max(1, min(int(math.Ceil(float64(lookahead)/float64(iv))), activeLimit))
+}
+
+// reschedule puts the domain in the ready heap if it can dispatch, or
+// takes it out. Caller holds q.mu.
+func (q *Queue) reschedule(dq *domainQueue) {
+	want := dq.canDispatch()
+	switch {
+	case want && dq.index < 0:
+		heap.Push(&q.ready, dq)
+	case want:
+		heap.Fix(&q.ready, dq.index)
+	case dq.index >= 0:
+		heap.Remove(&q.ready, dq.index)
+	}
 }
 
 // Queue is a persistent, rate-limited outbound queue.
@@ -417,8 +477,8 @@ func (q *Queue) next(now time.Time) (*Item, time.Duration) {
 		return nil, -1
 	}
 	dq := q.ready[0]
-	if !dq.lim.ready(now) {
-		return nil, dq.lim.next.Sub(now)
+	if at := dq.readyAt(); at.After(now) {
+		return nil, at.Sub(now)
 	}
 	it := dq.items[0]
 	dq.items[0] = nil
@@ -427,12 +487,9 @@ func (q *Queue) next(now time.Time) (*Item, time.Duration) {
 	q.global.take(now)
 	q.seq++
 	dq.seq = q.seq
+	dq.inflight++
 	q.inflight[it] = struct{}{}
-	if len(dq.items) > 0 {
-		heap.Fix(&q.ready, dq.index)
-	} else {
-		heap.Remove(&q.ready, dq.index)
-	}
+	q.reschedule(dq)
 	return it, 0
 }
 
@@ -555,8 +612,9 @@ func (q *Queue) admit(src string, fromDeferred bool, name string) {
 
 	q.mu.Lock()
 	dq := q.domainQueue(it.Domain)
-	if dq.count >= dq.cap {
-		b := q.bucketFor(dq.reserveSlot(time.Now(), q.cfg.BucketSize))
+	if dq.count >= dq.capacity(q.cfg.DomainLookahead, q.cfg.ActiveLimit) {
+		recheck := min(5*time.Second, q.cfg.DomainLookahead)
+		b := q.bucketFor(dq.reserveSlot(time.Now(), q.cfg.BucketSize, recheck))
 		q.buckets.add(b)
 		q.mu.Unlock()
 		if err := q.moveToDeferred(src, b, name); err != nil {
@@ -586,9 +644,7 @@ func (q *Queue) admit(src string, fromDeferred bool, name string) {
 	q.mu.Lock()
 	q.dropSource(fromDeferred)
 	dq.items = append(dq.items, it)
-	if dq.index < 0 {
-		heap.Push(&q.ready, dq)
-	}
+	q.reschedule(dq)
 	q.mu.Unlock()
 	notify(q.wake)
 }
@@ -620,27 +676,36 @@ func (q *Queue) domainQueue(name string) *domainQueue {
 	if !ok {
 		rate = q.cfg.DomainPerHour
 	}
-	dq = &domainQueue{lim: newLimiter(rate), cap: q.cfg.ActiveLimit, index: -1}
-	if rate > 0 {
-		// hold at most DomainLookahead worth of sends in memory
-		c := int(math.Ceil(float64(rate) * q.cfg.DomainLookahead.Hours()))
-		dq.cap = max(1, min(c, q.cfg.ActiveLimit))
+	conns, ok := q.cfg.DomainConnMax[name]
+	if !ok {
+		conns = q.cfg.DomainConns
 	}
+	dq = &domainQueue{lim: newLimiter(rate), maxConns: conns, index: -1}
 	q.domains[name] = dq
 	return dq
 }
 
 // reserveSlot returns when a parked entry should come back: after the
-// items already active for the domain and those parked before it.
-func (dq *domainQueue) reserveSlot(now time.Time, minDelay time.Duration) time.Time {
-	slot := dq.lim.next.Add(time.Duration(dq.count) * dq.lim.interval)
+// items already active for the domain and those parked before it. A
+// domain whose speed is not measured yet gets its entries back after
+// recheck, when it is.
+func (dq *domainQueue) reserveSlot(now time.Time, minDelay, recheck time.Duration) time.Time {
+	iv, known := dq.interval()
+	if !known {
+		return now.Add(max(minDelay, recheck))
+	}
+	slot := dq.lim.next
+	if slot.Before(now) {
+		slot = now
+	}
+	slot = slot.Add(time.Duration(dq.count) * iv)
 	if slot.Before(dq.reservedUntil) {
 		slot = dq.reservedUntil
 	}
 	if earliest := now.Add(minDelay); slot.Before(earliest) {
 		slot = earliest
 	}
-	dq.reservedUntil = slot.Add(dq.lim.interval)
+	dq.reservedUntil = slot.Add(iv)
 	return slot
 }
 
@@ -650,7 +715,7 @@ func (q *Queue) gcDomains() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for name, dq := range q.domains {
-		if dq.count == 0 && dq.index < 0 && dq.lim.ready(now) && !dq.reservedUntil.After(now) {
+		if dq.count == 0 && dq.index < 0 && dq.lim.ready(now) && !dq.reservedUntil.After(now) && !dq.pausedUntil.After(now) {
 			delete(q.domains, name)
 		}
 	}
@@ -668,7 +733,12 @@ func (q *Queue) process(it *Item) {
 
 	it.Attempts++
 	// Deliveries are not cancelled on shutdown: each has its own timeouts.
+	start := time.Now()
 	err = q.deliver(context.Background(), it, data)
+	q.recordDuration(it.Domain, time.Since(start))
+	if err != nil && !isPermanent(err) && isThrottle(err) {
+		q.pauseDomain(it.Domain, err)
+	}
 	switch {
 	case err == nil:
 		q.finish(it, path, "sent", nil)
@@ -679,6 +749,42 @@ func (q *Queue) process(it *Item) {
 	default:
 		q.retry(it, path, err)
 	}
+}
+
+// recordDuration updates the domain's average delivery time.
+func (q *Queue) recordDuration(domain string, d time.Duration) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if dq := q.domains[domain]; dq != nil {
+		if dq.avgDur == 0 {
+			dq.avgDur = d
+		} else {
+			dq.avgDur = (dq.avgDur*4 + d) / 5
+		}
+	}
+}
+
+// pauseDomain stops new deliveries to a domain for ThrottlePause, after
+// it signalled throttling (421) or none of its MX hosts could be reached.
+func (q *Queue) pauseDomain(domain string, err error) {
+	if q.cfg.ThrottlePause <= 0 {
+		return
+	}
+	until := time.Now().Add(q.cfg.ThrottlePause)
+	q.mu.Lock()
+	dq := q.domains[domain]
+	extended := dq != nil && until.After(dq.pausedUntil)
+	if extended {
+		first := !dq.pausedUntil.After(time.Now())
+		dq.pausedUntil = until
+		q.reschedule(dq)
+		q.mu.Unlock()
+		if first {
+			log.Printf("queue: pausing %s until %s: %v", domain, until.Format(time.TimeOnly), err)
+		}
+		return
+	}
+	q.mu.Unlock()
 }
 
 func (q *Queue) retryDelay(attempts int) time.Duration {
@@ -727,10 +833,13 @@ func (q *Queue) release(it *Item) {
 	q.mu.Lock()
 	if dq := q.domains[it.Domain]; dq != nil {
 		dq.count--
+		dq.inflight--
+		q.reschedule(dq)
 	}
 	delete(q.inflight, it)
 	q.active--
 	q.mu.Unlock()
+	notify(q.wake) // the domain may be below its connection limit again
 	notify(q.loadWake)
 }
 
@@ -837,6 +946,11 @@ func isPermanent(err error) bool {
 	return errors.As(err, &de) && de.Permanent
 }
 
+func isThrottle(err error) bool {
+	var de *DeliveryError
+	return errors.As(err, &de) && de.Throttle
+}
+
 func domainOf(addr string) string {
 	return strings.ToLower(addr[strings.LastIndexByte(addr, '@')+1:])
 }
@@ -847,17 +961,18 @@ func newID() string {
 	return time.Now().UTC().Format("20060102T150405") + "-" + hex.EncodeToString(b[:])
 }
 
-// domainHeap orders domains by when they may send next; ties go to the
-// domain served least recently.
+// domainHeap orders domains by when they may send next (rate limit and
+// pause); ties go to the domain served least recently. It only holds
+// domains that have items and a free connection.
 type domainHeap []*domainQueue
 
 func (h domainHeap) Len() int { return len(h) }
 func (h domainHeap) Less(i, j int) bool {
-	a, b := h[i], h[j]
-	if !a.lim.next.Equal(b.lim.next) {
-		return a.lim.next.Before(b.lim.next)
+	a, b := h[i].readyAt(), h[j].readyAt()
+	if !a.Equal(b) {
+		return a.Before(b)
 	}
-	return a.seq < b.seq
+	return h[i].seq < h[j].seq
 }
 func (h domainHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i]; h[i].index = i; h[j].index = j }
 func (h *domainHeap) Push(x any) {

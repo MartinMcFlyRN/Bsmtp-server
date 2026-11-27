@@ -36,6 +36,12 @@ your app ──SMTP──▶ bsmtp ──▶ disk queue ──▶ rate limiter �
 - **Direct MX delivery**: MX hosts are tried in preference order, falling back
   to the domain's address records when it has no MX. Null MX (RFC 7505) is
   handled. Opportunistic STARTTLS is used when the remote server offers it.
+- **Connection reuse and per-domain limits**:
+  - each connection carries several emails;
+  - a maximum number of simultaneous connections applies to each domain;
+  - a domain that replies `421` or cannot be reached is paused.
+
+  See [Connections and throttling](#connections-and-throttling).
 - **Queue management command**: `bsmtp queue stats | flush | remove` works
   while the server is running. See [Managing the queue](#managing-the-queue).
 - **Group fsync**: emails accepted at the same time share one disk flush.
@@ -139,7 +145,76 @@ How the limits are applied:
 |---|---|---|
 | `port` | `25` | Destination port. Change it only for testing |
 | `dial_timeout` | `"30s"` | Connection timeout |
-| `timeout` | `"5m"` | Maximum duration of one SMTP session with a remote MX |
+| `timeout` | `"5m"` | Maximum duration of one SMTP transaction with a remote MX |
+| `max_connections` | `2` | Maximum simultaneous connections to each destination domain. `0` means unlimited |
+| `[delivery.connections]` | empty | Per-domain overrides, for example `"gmail.com" = 5` |
+| `max_messages_per_connection` | `50` | Emails sent over one connection before `QUIT`. `1` opens a new connection for every email |
+| `idle_timeout` | `"15s"` | Close a connection unused for this long. `"0s"` disables reuse |
+| `throttle_pause` | `"5m"` | Pause the whole domain after a `421` reply or when none of its MX hosts is reachable. `"0s"` disables pausing |
+
+## Connections and throttling
+
+For deliverability, what counts most is how many connections you open to a
+provider at the same time. Too many parallel connections from one IP get
+throttled (`421 … too many connections`), slowed down or blocked. Reusing
+connections saves the TCP, TLS and EHLO handshakes on every email, often a few
+hundred milliseconds each.
+
+### Connection reuse
+
+- After a delivery, the connection stays open for the same destination domain.
+- The next email to that domain sends `RSET` and then its transaction.
+- If the server has dropped the connection in the meantime, a new one is opened
+  transparently. This does not count as a failed attempt.
+- A connection is closed with `QUIT` in any of these cases:
+  - it has sent `max_messages_per_connection` emails;
+  - it has been unused for `idle_timeout`;
+  - the server replies `421`;
+  - a network error occurs.
+- A rejected email (for example `550 user unknown`) does not close the
+  connection.
+
+### Connection limit per domain
+
+- bsmtp never runs more than `max_connections` deliveries to one domain at the
+  same time.
+- Each delivery uses one connection, so that is also the number of open
+  connections.
+- Other domains are not affected: their deliveries continue in parallel, up to
+  `queue.workers` in total.
+
+A domain limited only by connections, with no hourly rate, still cannot fill
+the active queue:
+
+- bsmtp measures the domain's average delivery time to estimate its throughput.
+- It keeps about 5 minutes' worth of sends in memory and parks the rest in
+  `deferred/`.
+- Until the first deliveries are measured, it keeps a small batch in memory and
+  checks the rest again after a few seconds.
+
+### Throttling pause
+
+When a delivery gets a `421` reply, or none of the domain's MX hosts can be
+reached (connection refused, timeout, DNS failure):
+
+- The whole domain is paused for `throttle_pause`.
+- Only the email that received the error counts as a retry attempt.
+- The other emails for that domain wait without using up attempts.
+- Other domains keep sending.
+
+`bsmtp queue stats` lists the paused domains. `bsmtp queue flush -domain <d>`
+resumes one immediately.
+
+### Suggested starting values
+
+| Setting | Suggested value |
+|---|---|
+| `max_connections` | `2` by default, a few more (3–5) for the big providers that accept them, and `1` for strict providers |
+| `max_messages_per_connection` | `20`–`100` |
+| `idle_timeout` | `10s`–`30s` |
+
+Watch `delivery.log` for `421` replies and lower the limits for domains that
+send them.
 
 ## Queue design
 
@@ -332,7 +407,7 @@ authentication.
 | [`commit.go`](commit.go) | Group fsync |
 | `sync_*.go`, `lock_*.go` | Platform-specific disk sync and directory lock |
 | [`limiter.go`](limiter.go) | Hourly rate limiter |
-| [`delivery.go`](delivery.go) | MX lookup and delivery to remote servers |
+| [`delivery.go`](delivery.go) | MX lookup, delivery, connection reuse, error classification |
 | `*_test.go` | Tests |
 
 ## Tests
@@ -356,9 +431,12 @@ The tests cover:
 - **No DKIM signing yet.** Major providers send unsigned bulk mail to spam.
   Configure SPF, DKIM and DMARC before sending campaigns.
 - **No SMTP AUTH.** Access is controlled only by the IP allowlist.
-- **No per-domain pause on throttling.** Each item is retried on its own, even
-  when a provider is temporarily rate-limiting you (for example Gmail
-  `421 4.7.28`).
+- **Only `421` replies and unreachable MX hosts pause a domain.** Some
+  providers signal throttling with other `4xx` codes (for example `451 4.7.x`).
+  Those count as normal temporary failures.
+- **Connections are not shared between domains.** Two domains hosted on the
+  same MX (for example several Google Workspace domains) each open their own
+  connections.
 - **Possible duplicates after a crash.** If the process dies during a delivery,
   that item is retried on restart and the recipient may receive it twice.
 - **One recipient per SMTP transaction** when delivering. This suits

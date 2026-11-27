@@ -436,3 +436,143 @@ func assertLog(t *testing.T, dir string, wants ...string) {
 		return true
 	})
 }
+
+func TestDomainConnectionLimit(t *testing.T) {
+	var mu sync.Mutex
+	cur := map[string]int{}
+	peak := map[string]int{}
+	total, totalPeak := 0, 0
+	f := &fakeDeliver{fn: func(it *Item) error {
+		mu.Lock()
+		cur[it.Domain]++
+		total++
+		peak[it.Domain] = max(peak[it.Domain], cur[it.Domain])
+		totalPeak = max(totalPeak, total)
+		mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		cur[it.Domain]--
+		total--
+		mu.Unlock()
+		return nil
+	}}
+	dir := t.TempDir()
+	q := runQueue(t, QueueConfig{
+		Dir: dir, Workers: 10,
+		DomainConns:   2,
+		DomainConnMax: map[string]int{"strict.com": 1},
+	}, f.deliver)
+	q.Enqueue("s@x.it", recipients(10, "a.com"), []byte("x"))
+	q.Enqueue("s@x.it", recipients(10, "b.com"), []byte("x"))
+	q.Enqueue("s@x.it", recipients(5, "strict.com"), []byte("x"))
+	waitFor(t, 5*time.Second, func() bool { return len(f.records()) == 25 && queueEmpty(dir) })
+
+	mu.Lock()
+	defer mu.Unlock()
+	if peak["a.com"] > 2 || peak["b.com"] > 2 || peak["strict.com"] > 1 {
+		t.Errorf("per-domain peaks %v exceed limits (2, 2, 1)", peak)
+	}
+	if totalPeak < 4 {
+		t.Errorf("total concurrency peaked at %d: other domains should not wait", totalPeak)
+	}
+}
+
+func TestThrottlePausesDomain(t *testing.T) {
+	var first atomic.Bool
+	f := &fakeDeliver{fn: func(it *Item) error {
+		if it.Domain == "busy.com" && first.CompareAndSwap(false, true) {
+			return &DeliveryError{Code: 421, Throttle: true, Msg: "4.7.0 slow down"}
+		}
+		return nil
+	}}
+	dir := t.TempDir()
+	q := runQueue(t, QueueConfig{
+		Dir: dir, Workers: 1, MaxRetries: 3,
+		RetryDelay: 10 * time.Millisecond, ThrottlePause: 300 * time.Millisecond,
+	}, f.deliver)
+	q.Enqueue("s@x.it", recipients(3, "busy.com"), []byte("x"))
+	waitFor(t, time.Second, func() bool { return len(f.records()) >= 1 })
+	q.Enqueue("s@x.it", []string{"a@other.com"}, []byte("x"))
+	waitFor(t, 3*time.Second, func() bool { return len(f.records()) == 5 && queueEmpty(dir) })
+
+	recs := f.records()
+	throttledAt := recs[0].at
+	for _, r := range recs[1:] {
+		gap := r.at.Sub(throttledAt)
+		switch {
+		case r.to == "a@other.com" && gap > 200*time.Millisecond:
+			t.Errorf("other.com waited %v: only busy.com should pause", gap)
+		case strings.HasSuffix(r.to, "@busy.com") && gap < 280*time.Millisecond:
+			t.Errorf("busy.com sent %v after the 421, during the pause", gap)
+		}
+	}
+	// only the email that got the 421 used an attempt
+	assertLog(t, dir, `"status":"deferred"`)
+	b, _ := os.ReadFile(filepath.Join(dir, "delivery.log"))
+	if n := strings.Count(string(b), `"status":"deferred"`); n != 1 {
+		t.Errorf("%d deferred entries, want 1", n)
+	}
+}
+
+func TestFlushResumesPausedDomain(t *testing.T) {
+	var first atomic.Bool
+	f := &fakeDeliver{fn: func(it *Item) error {
+		if first.CompareAndSwap(false, true) {
+			return &DeliveryError{Code: 421, Throttle: true, Msg: "slow down"}
+		}
+		return nil
+	}}
+	dir := t.TempDir()
+	q := runQueue(t, QueueConfig{Dir: dir, Workers: 1, MaxRetries: 3, RetryDelay: 10 * time.Millisecond, ThrottlePause: time.Hour}, f.deliver)
+	q.Enqueue("s@x.it", recipients(2, "busy.com"), []byte("x"))
+	waitFor(t, time.Second, func() bool { return len(q.AdminStats(false).Paused) == 1 })
+	if p := q.AdminStats(false).Paused[0]; p.Domain != "busy.com" || time.Until(p.Until) < 50*time.Minute {
+		t.Errorf("unexpected pause %+v", p)
+	}
+	q.Flush(QueueFilter{Domain: "busy.com"})
+	waitFor(t, 2*time.Second, func() bool { return queueEmpty(dir) })
+	if len(q.AdminStats(false).Paused) != 0 {
+		t.Error("domain still paused after flush")
+	}
+}
+
+// A domain limited only by connections must not take over the active
+// queue: the excess is parked using its measured throughput.
+func TestConnectionLimitedDomainIsParked(t *testing.T) {
+	var q *Queue
+	var maxDeferred atomic.Int32
+	f := &fakeDeliver{fn: func(it *Item) error {
+		if d := int32(q.Stats().Deferred); d > maxDeferred.Load() {
+			maxDeferred.Store(d)
+		}
+		if it.Domain == "big.com" {
+			time.Sleep(20 * time.Millisecond)
+		}
+		return nil
+	}}
+	dir := t.TempDir()
+	q = runQueue(t, QueueConfig{
+		Dir: dir, Workers: 4, ActiveLimit: 20,
+		DomainConns:     1,
+		DomainLookahead: 100 * time.Millisecond, // ~5 big.com emails in memory once measured
+	}, f.deliver)
+	q.Enqueue("s@x.it", recipients(40, "big.com"), []byte("x"))
+	q.Enqueue("s@x.it", recipients(3, "small.com"), []byte("x"))
+	deadline := time.Now().Add(5 * time.Second)
+	for !(len(f.records()) == 43 && queueEmpty(dir)) {
+		if time.Now().After(deadline) {
+			t.Fatalf("stuck: %d sent, stats %+v, buckets %v", len(f.records()), q.Stats(), q.buckets.h)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	smallDone := 0
+	for i, r := range f.records() {
+		if strings.HasSuffix(r.to, "@small.com") && i < 20 {
+			smallDone++
+		}
+	}
+	if smallDone != 3 {
+		t.Errorf("small.com waited behind big.com's backlog (%d of 3 in the first 20 sends)", smallDone)
+	}
+}

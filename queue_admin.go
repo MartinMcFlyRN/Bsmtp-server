@@ -1,7 +1,6 @@
 package main
 
 import (
-	"container/heap"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,12 +38,18 @@ func (f QueueFilter) match(from, to string) bool {
 
 // AdminStats is the result of a stats command.
 type AdminStats struct {
-	Incoming int           `json:"incoming"`
-	Active   int           `json:"active"`
-	InFlight int           `json:"in_flight"`
-	Deferred int           `json:"deferred"`
-	Corrupt  int           `json:"corrupt"`
-	Domains  []DomainStats `json:"domains,omitempty"`
+	Incoming int            `json:"incoming"`
+	Active   int            `json:"active"`
+	InFlight int            `json:"in_flight"`
+	Deferred int            `json:"deferred"`
+	Corrupt  int            `json:"corrupt"`
+	Paused   []PausedDomain `json:"paused,omitempty"`
+	Domains  []DomainStats  `json:"domains,omitempty"`
+}
+
+type PausedDomain struct {
+	Domain string    `json:"domain"`
+	Until  time.Time `json:"until"`
 }
 
 type DomainStats struct {
@@ -83,6 +88,13 @@ func (q *Queue) resetLoaderCache() {
 func (q *Queue) AdminStats(byDomain bool) AdminStats {
 	q.mu.Lock()
 	st := AdminStats{Incoming: q.incoming, Active: q.active, InFlight: len(q.inflight), Deferred: q.deferred}
+	now := time.Now()
+	for name, dq := range q.domains {
+		if dq.pausedUntil.After(now) {
+			st.Paused = append(st.Paused, PausedDomain{Domain: name, Until: dq.pausedUntil})
+		}
+	}
+	sort.Slice(st.Paused, func(i, j int) bool { return st.Paused[i].Domain < st.Paused[j].Domain })
 	var active map[string]int
 	if byDomain {
 		active = make(map[string]int)
@@ -133,8 +145,9 @@ func (q *Queue) AdminStats(byDomain bool) AdminStats {
 	return st
 }
 
-// Flush makes matching deferred entries due now. Rate limits still apply:
-// entries parked for a rate-limited domain are parked again in order.
+// Flush makes matching deferred entries due now and resumes paused
+// domains. Rate limits still apply: entries parked for a rate-limited
+// domain are parked again in order.
 func (q *Queue) Flush(f QueueFilter) (int, error) {
 	moved := 0
 	var err error
@@ -149,6 +162,8 @@ func (q *Queue) Flush(f QueueFilter) (int, error) {
 		for name, dq := range q.domains {
 			if f.Domain == "" || strings.EqualFold(f.Domain, name) {
 				dq.reservedUntil = time.Time{} // re-park from the front
+				dq.pausedUntil = time.Time{}   // and resume a paused domain
+				q.reschedule(dq)
 			}
 		}
 		q.mu.Unlock()
@@ -194,9 +209,7 @@ func (q *Queue) Remove(f QueueFilter) (removed, inFlight int) {
 			dq.items = kept
 			dq.count -= n
 			q.active -= n
-			if len(dq.items) == 0 && dq.index >= 0 {
-				heap.Remove(&q.ready, dq.index)
-			}
+			q.reschedule(dq)
 		}
 		for it := range q.inflight {
 			if f.match(it.From, it.To) {

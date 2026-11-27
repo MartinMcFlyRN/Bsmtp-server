@@ -55,5 +55,22 @@ domain = 2000
 # Destination SMTP port (25 in production).
 port = 25
 dial_timeout = "30s"
-# Max duration of a single SMTP session with a remote MX.
+# Max duration of one SMTP transaction with a remote MX.
 timeout = "5m"
+# Max simultaneous connections to each destination domain. 0 = unlimited.
+# Too many parallel connections from one IP get you throttled.
+max_connections = 2
+# Connections are reused: up to this many emails per connection, then QUIT.
+# 1 = a new connection for every email.
+max_messages_per_connection = 50
+# Close a connection after this long without use. "0s" = no reuse.
+idle_timeout = "15s"
+# When a domain replies 421 or none of its MX can be reached, stop sending
+# to the whole domain for this long. "0s" = never pause.
+throttle_pause = "5m"
+
+# Per-domain overrides of max_connections.
+[delivery.connections]
+"gmail.com"   = 5
+"outlook.com" = 3
+"libero.it"   = 1

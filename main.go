@@ -47,7 +47,8 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	queue, err := NewQueue(cfg.queueConfig(), cfg.deliverer().Deliver)
+	deliverer := cfg.deliverer()
+	queue, err := NewQueue(cfg.queueConfig(), deliverer.Deliver)
 	if err != nil {
 		log.Fatalf("opening queue %s: %v", cfg.Queue.Dir, err)
 	}
@@ -84,6 +85,7 @@ func main() {
 		stopQueue()
 		select {
 		case <-queueDone:
+			deliverer.Close() // QUIT open connections
 		case <-time.After(30 * time.Second):
 			log.Println("queue: in-flight deliveries still running, exiting anyway (they will be retried)")
 		}

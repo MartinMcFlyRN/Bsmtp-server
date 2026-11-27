@@ -8,13 +8,14 @@ import (
 	"log"
 	"os"
 	"text/tabwriter"
+	"time"
 )
 
 const queueUsage = `usage: bsmtp queue <command> [options]
 
 Commands:
   stats   [-domains] [-top N]               show how many emails are in each state
-  flush   [-from A] [-to A] [-domain D]     retry deferred emails now
+  flush   [-from A] [-to A] [-domain D]     retry deferred emails now, resume paused domains
   remove  (-from A | -to A | -domain D | -all)  delete emails from the queue
 
 Every command accepts -config <file> (default bsmtp.toml).
@@ -103,6 +104,10 @@ func printStats(w io.Writer, st *AdminStats, top int) {
 	fmt.Fprintf(w, "%-9s %10d\n", "deferred", st.Deferred)
 	fmt.Fprintf(w, "%-9s %10d\n", "corrupt", st.Corrupt)
 	fmt.Fprintf(w, "%-9s %10d\n", "total", st.Incoming+st.Active+st.Deferred)
+	for _, p := range st.Paused {
+		fmt.Fprintf(w, "paused    %s until %s (resume now with: bsmtp queue flush -domain %s)\n",
+			p.Domain, p.Until.Local().Format(time.TimeOnly), p.Domain)
+	}
 
 	if st.Domains == nil {
 		return
